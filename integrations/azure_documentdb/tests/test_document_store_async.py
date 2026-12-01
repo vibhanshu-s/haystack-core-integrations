@@ -21,6 +21,7 @@ from haystack.testing.document_store_async import (
 )
 from pymongo import InsertOne, ReplaceOne, UpdateOne
 from pymongo.errors import BulkWriteError
+from pymongo.results import BulkWriteResult
 
 from haystack_integrations.document_stores.azure_documentdb import AzureDocumentDBDocumentStore
 
@@ -67,12 +68,19 @@ async def test_async_filter_mutation_methods(mocked_store_collection_async):
 )
 async def test_write_documents_async_policies(mocked_store_collection_async, policy, operation_type):
     store, collection, _, _ = mocked_store_collection_async
-    collection.count_documents = AsyncMock(return_value=0)
-    collection.bulk_write = AsyncMock()
+    collection.bulk_write = AsyncMock(return_value=BulkWriteResult({"nUpserted": 1}, acknowledged=True))
 
     assert await store.write_documents_async([Document(id="one", content="text")], policy=policy) == 1
     operation = collection.bulk_write.await_args.args[0][0]
     assert isinstance(operation, operation_type)
+
+
+async def test_write_documents_async_skip_counts_only_documents_the_server_inserted(mocked_store_collection_async):
+    store, collection, _, _ = mocked_store_collection_async
+    collection.bulk_write = AsyncMock(return_value=BulkWriteResult({"nUpserted": 1}, acknowledged=True))
+    documents = [Document(id="one", content="first"), Document(id="one", content="second"), Document(id="two")]
+
+    assert await store.write_documents_async(documents, policy=DuplicatePolicy.SKIP) == 1
 
 
 async def test_write_documents_async_translates_bulk_write_error(mocked_store_collection_async):

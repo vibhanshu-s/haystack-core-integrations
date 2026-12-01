@@ -14,6 +14,7 @@ from haystack.testing.document_store import DocumentStoreBaseExtendedTests
 from haystack.utils import Secret
 from pymongo import InsertOne, ReplaceOne, UpdateOne
 from pymongo.errors import BulkWriteError
+from pymongo.results import BulkWriteResult
 
 from haystack_integrations.document_stores.azure_documentdb import AzureDocumentDBDocumentStore
 from haystack_integrations.document_stores.azure_documentdb.document_store import AzureIdentityTokenCallback
@@ -218,11 +219,21 @@ def test_filter_mutation_methods(mocked_store_collection):
 )
 def test_write_documents_policies(mocked_store_collection, policy, operation_type):
     store, collection, _, _ = mocked_store_collection
-    collection.count_documents.return_value = 0
+    collection.bulk_write.return_value = BulkWriteResult({"nUpserted": 1}, acknowledged=True)
 
     assert store.write_documents([Document(id="one", content="text")], policy=policy) == 1
     operation = collection.bulk_write.call_args.args[0][0]
     assert isinstance(operation, operation_type)
+
+
+def test_write_documents_skip_counts_only_documents_the_server_inserted(mocked_store_collection):
+    store, collection, _, _ = mocked_store_collection
+    # "one" is repeated in the batch and "two" is already stored, so the server upserts only "one".
+    collection.bulk_write.return_value = BulkWriteResult({"nUpserted": 1}, acknowledged=True)
+    documents = [Document(id="one", content="first"), Document(id="one", content="second"), Document(id="two")]
+
+    assert store.write_documents(documents, policy=DuplicatePolicy.SKIP) == 1
+    assert len(collection.bulk_write.call_args.args[0]) == 3
 
 
 def test_write_documents_rejects_invalid_input(mocked_store_collection):

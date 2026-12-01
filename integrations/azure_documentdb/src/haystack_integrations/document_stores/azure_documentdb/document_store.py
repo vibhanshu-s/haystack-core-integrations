@@ -20,6 +20,7 @@ from pymongo.auth_oidc import OIDCCallback, OIDCCallbackContext, OIDCCallbackRes
 from pymongo.collection import Collection
 from pymongo.driver_info import DriverInfo
 from pymongo.errors import BulkWriteError
+from pymongo.results import BulkWriteResult
 
 from haystack_integrations.document_stores.azure_documentdb.filters import _normalize_filters
 
@@ -345,22 +346,27 @@ class AzureDocumentDBDocumentStore:
         return self._write_documents(self._collection, documents, policy)
 
     def _write_documents(self, collection: Collection, documents: list[Document], policy: DuplicatePolicy) -> int:
-        existing = 0
-        if policy == DuplicatePolicy.SKIP:
-            existing = collection.count_documents({"id": {"$in": [document.id for document in documents]}})
-        operations, written = self._prepare_write_operations(documents, policy, existing)
+        operations, written = self._prepare_write_operations(documents, policy)
         if not operations:
             return 0
         try:
-            collection.bulk_write(operations)
+            result = collection.bulk_write(operations)
         except BulkWriteError as error:
             details = error.details.get("writeErrors", []) if error.details else []
             msg = f"Duplicate documents found: {details}"
             raise DuplicateDocumentError(msg) from error
+        return self._count_written(result, policy, written)
+
+    @staticmethod
+    def _count_written(result: BulkWriteResult, policy: DuplicatePolicy, written: int) -> int:
+        # Under SKIP, an `$setOnInsert` upsert only writes when no document with that id exists yet,
+        # including one inserted earlier in the same batch, so the server's upsert count is exact.
+        if policy == DuplicatePolicy.SKIP:
+            return result.upserted_count
         return written
 
     def _prepare_write_operations(
-        self, documents: list[Document], policy: DuplicatePolicy, existing: int = 0
+        self, documents: list[Document], policy: DuplicatePolicy
     ) -> tuple[list[InsertOne[dict[str, Any]] | ReplaceOne[dict[str, Any]] | UpdateOne], int]:
         if any(not isinstance(document, Document) for document in documents):
             msg = "param 'documents' must contain a list of objects of type Document"
@@ -373,7 +379,8 @@ class AzureDocumentDBDocumentStore:
         operations: list[InsertOne[dict[str, Any]] | ReplaceOne[dict[str, Any]] | UpdateOne]
         if policy == DuplicatePolicy.SKIP:
             operations = [UpdateOne({"id": doc["id"]}, {"$setOnInsert": doc}, upsert=True) for doc in mongo_documents]
-            written = len(documents) - existing
+            # The real count is only known after the write, see `_count_written`.
+            written = 0
         elif policy == DuplicatePolicy.FAIL:
             operations = [InsertOne(doc) for doc in mongo_documents]
             written = len(documents)
@@ -396,21 +403,16 @@ class AzureDocumentDBDocumentStore:
         """
         await self._ensure_connection_setup_async()
         assert self._collection_async is not None
-        existing = 0
-        if policy == DuplicatePolicy.SKIP:
-            existing = await self._collection_async.count_documents(
-                {"id": {"$in": [document.id for document in documents]}}
-            )
-        operations, written = self._prepare_write_operations(documents, policy, existing)
+        operations, written = self._prepare_write_operations(documents, policy)
         if not operations:
             return 0
         try:
-            await self._collection_async.bulk_write(operations)
+            result = await self._collection_async.bulk_write(operations)
         except BulkWriteError as error:
             details = error.details.get("writeErrors", []) if error.details else []
             msg = f"Duplicate documents found: {details}"
             raise DuplicateDocumentError(msg) from error
-        return written
+        return self._count_written(result, policy, written)
 
     def delete_documents(self, document_ids: list[str]) -> None:
         """
